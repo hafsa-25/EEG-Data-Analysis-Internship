@@ -1,0 +1,68 @@
+import os
+import numpy as np
+import pandas as pd
+from scipy.stats import skew, kurtosis
+from scipy.signal import welch
+from pathlib import Path
+
+# Settings
+IMPORTANT_CHANNELS = ['C3', 'C4', 'Cz', 'FC3', 'FC4', 'CP3', 'CP4']
+BAND_TARGET_CHANNELS = ['Cz', 'C3', 'C4']
+FS = 160  # Sampling frequency (Hz)
+OUTPUT_DIRS = {'stroke': Path("stroke_trials"), 'normal': Path("normal_trials")}
+
+# Ensure output dirs exist
+for d in OUTPUT_DIRS.values():
+    d.mkdir(exist_ok=True)
+
+# Define delta/theta
+BANDS = {'delta': (0.5, 4), 'theta': (4, 8)}
+
+def compute_rel_band_features(sig):
+    freqs, psd = welch(sig, FS, nperseg=FS*2, scaling="density")
+    # sum of slow-wave power
+    mask = (freqs >= BANDS['delta'][0]) & (freqs <= BANDS['theta'][1])
+    total = psd[mask].sum()
+    feats = {}
+    for band, (low,high) in BANDS.items():
+        power = psd[(freqs>=low)&(freqs<=high)].sum()
+        feats[f'{band}_rel'] = power / total if total>0 else 0
+    return feats
+
+def extract_features(df):
+    feats = {}
+    for ch in IMPORTANT_CHANNELS:
+        if ch not in df.columns:
+            continue
+        sig = df[ch].values
+        feats[f'{ch}_Mean'] = np.mean(sig)
+        feats[f'{ch}_STD'] = np.std(sig)
+        feats[f'{ch}_Skew'] = skew(sig)
+        feats[f'{ch}_Kurtosis'] = kurtosis(sig)
+        feats[f'{ch}_RMS'] = np.sqrt(np.mean(sig**2))
+        feats[f'{ch}_ZeroCross'] = ((sig[:-1]*sig[1:])<0).sum()
+        if ch in BAND_TARGET_CHANNELS:
+            band = compute_rel_band_features(sig)
+            feats[f'{ch}_delta_rel'] = band['delta_rel']
+            feats[f'{ch}_theta_rel'] = band['theta_rel']
+            feats[f'{ch}_DAR'] = band['delta_rel'] / (band['theta_rel'] + 1e-8)
+            feats[f'{ch}_DTABR'] = band['delta_rel'] + band['theta_rel']
+    return feats
+
+def process_folder(input_dir, output_dir):
+    for sub in sorted(Path(input_dir).iterdir()):
+        if not sub.is_dir():
+            continue
+        rows = []
+        for ep in sorted(sub.glob("epoch_*.csv")):
+            df = pd.read_csv(ep)
+            feat = extract_features(df)
+            feat['Trial_ID'] = ep.stem
+            feat['Label'] = int(df['labels'].iloc[0]) if 'labels' in df.columns else np.nan
+            rows.append(feat)
+        if rows:
+            pd.DataFrame(rows).to_csv(output_dir / f"{sub.name}.csv", index=False)
+            print(f"{sub.name} → {len(rows)} trials")
+
+process_folder("stroke-trials", OUTPUT_DIRS['stroke'])
+process_folder("normal-trials", OUTPUT_DIRS['normal'])
