@@ -1,0 +1,91 @@
+from collections import Counter
+import numpy as np
+import pandas as pd
+
+from sklearn.model_selection import train_test_split, StratifiedKFold, GridSearchCV
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, classification_report
+from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline as ImbPipeline
+
+from sklearn.ensemble import RandomForestClassifier
+
+# Load data
+df = pd.read_csv(r"C:\Users\DELL\Documents\MyProject\intern\combined_dataset.csv")
+X = df.drop(columns=['Trial_ID', 'Label'])
+y = df['Label']
+print("Original dataset shape:", Counter(y))
+
+# Split before SMOTE to avoid leakage
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, stratify=y, test_size=0.2, random_state=42
+)
+print("Training set shape before SMOTE:", Counter(y_train))
+
+# Apply SMOTE on training set only
+smote = SMOTE(sampling_strategy=1.0, random_state=42)
+X_res, y_res = smote.fit_resample(X_train, y_train)
+print("Training set shape after SMOTE:", Counter(y_res))
+
+# Create pipeline with scaling and classifier
+pipeline = ImbPipeline([
+    ('scale', StandardScaler()),
+    ('clf', RandomForestClassifier(class_weight='balanced', random_state=42))
+])
+
+# Parameter grid for hyperparameter tuning of Random Forest
+param_grid = {
+    'clf__n_estimators': [100, 200],
+    'clf__max_depth': [None, 10],
+    'clf__min_samples_split': [2, 5],
+    'clf__min_samples_leaf': [1, 2]
+}
+
+# Cross-validation setup
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+# GridSearchCV for tuning based on accuracy
+grid = GridSearchCV(
+    estimator=pipeline,
+    param_grid=param_grid,
+    scoring='accuracy',
+    cv=cv,
+    n_jobs=-1,
+    verbose=2,
+    return_train_score=True
+)
+
+# Fit the grid search
+grid.fit(X_res, y_res)
+
+# Output best results
+print("\nBest hyperparameters:", grid.best_params_)
+print(f"Training Accuracy (CV mean train_accuracy): {grid.cv_results_['mean_train_score'][grid.best_index_]:.4f}")
+print(f"Best CV Accuracy: {grid.best_score_:.4f}")
+
+# Evaluate best model on test set
+best_clf = grid.best_estimator_
+y_pred = best_clf.predict(X_test)
+test_acc = accuracy_score(y_test, y_pred)
+print(f"\nTest Accuracy: {test_acc:.4f}")
+print("\nTest classification report:")
+print(classification_report(y_test, y_pred, target_names=[' STROKE (0)', 'NORMAL (1)']))
+from sklearn.metrics import ConfusionMatrixDisplay, confusion_matrix
+import matplotlib.pyplot as plt
+
+# Optionally compute cm for logic/values
+cm = confusion_matrix(y_test, y_pred, labels=[0, 1])
+
+# Use the class method and pass normalize argument there
+disp = ConfusionMatrixDisplay.from_predictions(
+    y_test,
+    y_pred,
+    labels=[0, 1],
+    display_labels=['Class 0', 'Class 1'],
+    normalize='true',     
+    cmap='viridis',
+    values_format='.2f'   
+)
+plt.title("Normalized Confusion Matrix (row-wise)")
+plt.show()
+
