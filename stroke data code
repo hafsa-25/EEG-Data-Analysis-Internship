@@ -1,0 +1,103 @@
+import os
+from pathlib import Path
+import mne
+import pandas as pd
+from mne.preprocessing import ICA
+
+# important channels 
+KEEP_CHS = ["C3", "C4", "Cz", "FC3", "FC4", "CP3", "CP4"]
+#function for whole process
+def preprocess_and_export(edf_path, ev_df, output_dir,
+                          skip_trial_type=2,
+                          l_freq=0.5, h_freq=40.0,
+                          do_ica=True,
+                          ica_n_components=20):
+#loading file
+    raw = mne.io.read_raw_edf(edf_path, preload=True)
+#drooping unnamed channels
+    raw.drop_channels([''], on_missing='ignore')
+#filtering
+    raw.filter(l_freq, h_freq)
+#interpolate bad channels
+    raw.set_channel_types({'HEOL':'eog', 'HEOR':'eog'})
+    raw.set_montage("standard_1020", match_case=False, on_missing='warn')
+    raw.info['bads'] = ['CPz']
+    raw.interpolate_bads(reset_bads=False)
+#aply ica
+    if do_ica:
+        ica = ICA(n_components=ica_n_components, random_state=42)
+        ica.fit(raw)
+        ica.apply(raw)
+#resample to 160hz
+    raw.resample(160, npad="auto")
+#extracting events/epochs
+    ev = ev_df.copy()
+    ev = ev[ev['stim_file'] == 'stim2.mp4']
+    ev = ev[ev['trial_type'] != skip_trial_type].reset_index(drop=True)
+    ev['onset_s'] = ev['onset'] / 1000.0
+    ev['duration_s'] = ev['duration'] / 1000.0
+
+    max_time = raw.times[-1]
+    ev = ev[ev['onset_s'] + ev['duration_s'] <= max_time].reset_index(drop=True)
+    if ev.empty:
+        raise RuntimeError("No valid events after trimming to data length.")
+
+    ann = mne.Annotations(
+        onset=ev['onset_s'].tolist(),
+        duration=ev['duration_s'].tolist(),
+        description=ev['trial_type'].astype(str).tolist()
+    )
+    raw.set_annotations(ann)
+    events, event_id = mne.events_from_annotations(raw)
+
+    epochs = mne.Epochs(
+        raw, events, event_id=event_id,
+        tmin=0.0, tmax=4.0,
+        baseline=None, preload=True,
+        reject=None, flat=None,
+        reject_by_annotation=False
+    )
+    epochs.drop_bad()
+
+    data = epochs.get_data()  # shape: (n_epochs, n_channels, n_times)
+    times = epochs.times
+    ch_names = epochs.ch_names
+
+    # Select only the desired channels
+    pick_idxs = [ch_names.index(ch) for ch in KEEP_CHS if ch in ch_names]
+    if not pick_idxs:
+        raise RuntimeError("None of the specified channels found in recording!")
+
+    data = data[:, pick_idxs, :]
+    ch_names = [ch for ch in ch_names if ch in KEEP_CHS]
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(len(data)):
+        df = pd.DataFrame(data[i].T, columns=ch_names)
+        df.insert(0, 'time', times)
+        df.insert(0, 'epoch', i)
+        df['labels'] = 0
+        fname = f'epoch_{i:02d}.csv'
+        df.to_csv(output_dir / fname, index=False)
+
+    print(f"{output_dir.name}: {len(data)} epochs exported")
+
+if __name__ == "__main__":
+    base_dir = Path(r"C:\Users\DELL\Downloads\edffile\edffile")
+    events_tsv = Path(r"C:\Users\DELL\Downloads\task-motor-imagery_events.tsv")
+    ev_df = pd.read_csv(events_tsv, sep='\t')
+    ev_df = ev_df.loc[:, ~ev_df.columns.str.contains('^Unnamed', case=False)]
+
+    for edf_path in base_dir.rglob("*.edf"):
+        subject_dir = edf_path.parent.parent
+        subj_name = subject_dir.name
+        output_dir = Path("stroke-trials") / subj_name
+        try:
+            preprocess_and_export(
+                edf_path=str(edf_path),
+                ev_df=ev_df,
+                output_dir=output_dir,
+                skip_trial_type=2
+            )
+        except Exception as e:
+            print(f"{subj_name} failed: {e}")
