@@ -1,0 +1,128 @@
+import numpy as np
+import pandas as pd
+import mne
+from pathlib import Path
+from mne.io import read_raw_edf, concatenate_raws
+from mne.preprocessing import ICA
+import os
+
+BASE_DIR = Path(r"C:\Users\DELL\Downloads\eeg-motor-movementimagery-dataset-1.0.0\files")
+RUNS = [4, 8, 12]
+EXPORT_DIR = Path("normal-trial")
+EXPORT_DIR.mkdir(exist_ok=True)
+
+#  32 target EEG channels to keep
+target_channels = [
+    'FC3', 'FC4','Cz', 'C3', 'C4','CP3', 'CP4'
+]
+
+# Channel renaming and filtering function according to in stroke
+def clean_channel_names(df):
+    rename_map = {
+        'fp1': 'FP1', 'fp1.': 'FP1',
+        'fp2': 'FP2', 'fp2.': 'FP2',
+        'fz': 'Fz', 'fz.': 'Fz',
+        'f3': 'F3', 'f3.': 'F3',
+        'f4': 'F4', 'f4.': 'F4',
+        'f7': 'F7', 'f7.': 'F7',
+        'f8': 'F8', 'f8.': 'F8',
+        'fc3': 'FC3', 'fc3.': 'FC3',
+        'fc4': 'FC4', 'fc4.': 'FC4',
+        'fcz': 'FCz', 'fcz.': 'FCz',
+        'ft7': 'FT7', 'ft7.': 'FT7',
+        'ft8': 'FT8', 'ft8.': 'FT8',
+        'c3': 'C3', 'c3.': 'C3',
+        'c4': 'C4', 'c4.': 'C4',
+        'cz': 'Cz', 'cz.': 'Cz',
+        't3': 'T3', 't3.': 'T3','t7.': 'T7',
+        't4': 'T4', 't4.': 'T4', 't8.':'T8',
+        'cp3': 'CP3', 'cp3.': 'CP3',
+        'cp4': 'CP4', 'cp4.': 'CP4',
+        'cpz': 'CPz', 'cpz.': 'CPz',
+        'tp7': 'TP7', 'tp7.': 'TP7',
+        'tp8': 'TP8', 'tp8.': 'TP8',
+        'p3': 'P3', 'p3.': 'P3',
+        'p4': 'P4', 'p4.': 'P4',
+        'pz': 'Pz', 'pz.': 'Pz',
+        'o1': 'O1', 'o1.': 'O1',
+        'o2': 'O2', 'o2.': 'O2',
+        'oz': 'Oz', 'oz.': 'Oz',
+        't5': 'T5', 't5.': 'T5',
+        't6': 'T6', 't6.': 'T6'
+    }
+
+    cleaned = {}
+    for col in df.columns:
+        if col in ['epoch', 'time', 'labels']:
+            cleaned[col] = col
+            continue
+        norm_col = col.replace('.', '').strip().lower()
+        mapped = rename_map.get(norm_col)
+        if mapped:
+            cleaned[col] = mapped
+
+    df = df.rename(columns=cleaned)
+
+    # Keep only desired channels
+    keep_cols = ['epoch', 'time', 'labels'] + [ch for ch in target_channels if ch in df.columns]
+    return df[keep_cols]
+
+#  Process each subject and export trials
+def process_subject(subj_folder):
+    edf_files = sorted([
+        f for f in subj_folder.glob(f"{subj_folder.name}R*.edf")
+        if int(f.stem[-2:]) in RUNS
+    ], key=lambda f: int(f.stem[-2:]))
+
+    if not edf_files:
+        print(f" No task2 EDF files found for {subj_folder.name}")
+        return
+
+    raws = [read_raw_edf(str(f), preload=True) for f in edf_files]
+    raw = concatenate_raws(raws)
+          #PREPROCESSING#
+#FILTERING
+    raw.filter(0.5, 40)
+    raw.set_montage('standard_1020', on_missing='warn')
+#ICA
+    ica = ICA(n_components=20, random_state=42)
+    ica.fit(raw)
+    raw = ica.apply(raw)
+#MAKING EPOCHS
+    events, event_id = mne.events_from_annotations(raw)
+    if 'T1' not in event_id or 'T2' not in event_id:
+        print(f"Missing T1 or T2 events for {subj_folder.name}")
+        return
+
+    mask = np.isin(events[:, 2], [event_id['T1'], event_id['T2']])
+    epochs = mne.Epochs(
+        raw, events[mask],
+        event_id={'T1': event_id['T1'], 'T2': event_id['T2']},
+        tmin=0.0, tmax=4.0,
+        baseline=None, preload=True,
+        reject=None, flat=None
+    )
+    print(f" Created {len(epochs)} epochs for subject {subj_folder.name}")
+
+    data, times, ch_names = epochs.get_data(), epochs.times, epochs.ch_names
+
+    subj_out_dir = EXPORT_DIR / subj_folder.name
+    subj_out_dir.mkdir(parents=True, exist_ok=True)
+
+    for i in range(len(epochs)):
+        df = pd.DataFrame(data[i].T, columns=ch_names)
+        df.insert(0, 'time', times)
+        df.insert(0, 'epoch', i)
+        df['labels'] = 1
+        df = clean_channel_names(df)
+        df.to_csv(subj_out_dir / f"epoch_{i:02d}.csv", index=False)
+
+    print(f" {subj_folder.name}: {len(epochs)} trials exported to {subj_out_dir}")
+
+#  Main execution loop
+for subj in sorted(BASE_DIR.iterdir()):
+    if subj.is_dir() and subj.name.lower().startswith('s'):
+        try:
+            process_subject(subj)
+        except Exception as e:
+            print(f" {subj.name} failed: {e}")
